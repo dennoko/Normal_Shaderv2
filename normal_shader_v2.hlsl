@@ -1,189 +1,348 @@
-// Normal Visualization Shader for DirectX/OpenGL
-// 法線可視化シェーダー - ノーマルマップ強度調整対応
-
-cbuffer ConstantBuffer : register(b0)
+Shader "Custom/NormalVisualization"
 {
-    matrix World;               // ワールド変換行列
-    matrix View;                // ビュー変換行列
-    matrix Projection;          // プロジェクション変換行列
-    float4 CameraPosition;      // カメラ位置
-    float NormalMapIntensity;   // ノーマルマップの強度 (0.0 - 2.0)
-    float3 padding;
-};
+    Properties
+    {
+        _NormalMap ("Normal Map", 2D) = "bump" {}
+        _NormalMapIntensity ("Normal Map Intensity", Range(0.0, 2.0)) = 1.0
+        [Toggle] _ShowNormalVisualization ("Show Normal Visualization", Float) = 0.3
+        [Enum(View Based,0,Direct Normal,1,Mixed,2)] _ColorMode ("Color Mode", Float) = 2
+    }
 
-// テクスチャとサンプラー
-Texture2D NormalMap : register(t0);        // ノーマルマップテクスチャ
-SamplerState DefaultSampler : register(s0); // デフォルトサンプラー
+    SubShader
+    {
+        Tags 
+        { 
+            "RenderType"="Opaque" 
+            "RenderPipeline"="UniversalPipeline"
+            "Queue"="Geometry"
+        }
+        LOD 200
 
-// 頂点シェーダーの入力構造体
-struct VertexInput
-{
-    float3 Position : POSITION;    // ローカル座標での位置
-    float3 Normal : NORMAL;        // 法線ベクトル
-    float3 Tangent : TANGENT;      // タンジェントベクトル
-    float2 TexCoord : TEXCOORD0;   // テクスチャ座標
-};
+        Pass
+        {
+            Name "NormalVisualization"
+            Tags { "LightMode"="UniversalForward" }
 
-// 頂点シェーダーの出力構造体（ピクセルシェーダーの入力）
-struct VertexOutput
-{
-    float4 Position : SV_POSITION;     // スクリーン座標での位置
-    float3 WorldPosition : TEXCOORD0;  // ワールド座標での位置
-    float3 WorldNormal : TEXCOORD1;    // ワールド座標での法線
-    float3 WorldTangent : TEXCOORD2;   // ワールド座標でのタンジェント
-    float3 WorldBitangent : TEXCOORD3; // ワールド座標でのバイタンジェント
-    float2 TexCoord : TEXCOORD4;       // テクスチャ座標
-};
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_instancing
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS
+            #pragma multi_compile _ _MAIN_LIGHT_SHADOWS_CASCADE
 
-// 頂点シェーダー
-VertexOutput VSMain(VertexInput input)
-{
-    VertexOutput output;
-    
-    // ワールド座標に変換
-    float4 worldPos = mul(float4(input.Position, 1.0f), World);
-    output.WorldPosition = worldPos.xyz;
-    
-    // ビュー・プロジェクション変換を適用
-    float4 viewPos = mul(worldPos, View);
-    output.Position = mul(viewPos, Projection);
-    
-    // 法線、タンジェント、バイタンジェントをワールド座標に変換
-    output.WorldNormal = normalize(mul(input.Normal, (float3x3)World));
-    output.WorldTangent = normalize(mul(input.Tangent, (float3x3)World));
-    
-    // バイタンジェントを計算
-    output.WorldBitangent = normalize(cross(output.WorldNormal, output.WorldTangent));
-    
-    // テクスチャ座標をそのまま渡す
-    output.TexCoord = input.TexCoord;
-    
-    return output;
-}
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
 
-// ノーマルマップからタンジェント空間の法線を取得し、強度を調整する関数
-float3 GetAdjustedNormalFromMap(float2 texCoord, float intensity)
-{
-    // ノーマルマップから法線を取得 (0-1 range)
-    float3 normalMap = NormalMap.Sample(DefaultSampler, texCoord).rgb;
-    
-    // -1から1の範囲に変換
-    normalMap = normalMap * 2.0f - 1.0f;
-    
-    // 強度を調整（XYを調整、Zは正規化で自動調整）
-    normalMap.xy *= intensity;
-    
-    // Zを再計算して正規化
-    normalMap.z = sqrt(max(0.0f, 1.0f - dot(normalMap.xy, normalMap.xy)));
-    
-    return normalize(normalMap);
-}
+            // Properties
+            TEXTURE2D(_NormalMap);
+            SAMPLER(sampler_NormalMap);
+            
+            CBUFFER_START(UnityPerMaterial)
+                float4 _NormalMap_ST;
+                float _NormalMapIntensity;
+                float _ShowNormalVisualization;
+                float _ColorMode;
+            CBUFFER_END
 
-// タンジェント空間からワールド空間への変換
-float3 TangentToWorldNormal(float3 tangentNormal, float3 worldNormal, float3 worldTangent, float3 worldBitangent)
-{
-    // TBN行列を構築
-    float3x3 TBN = float3x3(
-        worldTangent,
-        worldBitangent,
-        worldNormal
-    );
-    
-    // タンジェント空間の法線をワールド空間に変換
-    return normalize(mul(tangentNormal, TBN));
-}
+            // 頂点シェーダーの入力構造体
+            struct Attributes
+            {
+                float4 positionOS : POSITION;     // オブジェクト空間での位置
+                float3 normalOS : NORMAL;         // オブジェクト空間での法線
+                float4 tangentOS : TANGENT;       // オブジェクト空間でのタンジェント（w成分含む）
+                float2 uv : TEXCOORD0;            // テクスチャ座標
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
 
-// 視点方向に基づく色の計算
-float3 CalculateViewBasedColor(float3 worldNormal, float3 viewDirection)
-{
-    // 法線と視点方向の内積を計算
-    float viewDot = dot(worldNormal, viewDirection);
-    
-    // 内積値を0-1の範囲にマップ
-    float normalizedDot = viewDot * 0.5f + 0.5f;
-    
-    // 色を計算：
-    // - 視点に向いている面：暖色系（赤-オレンジ）
-    // - 視点から離れている面：寒色系（青-紫）
-    float3 warmColor = float3(1.0f, 0.5f, 0.2f);  // オレンジ
-    float3 coolColor = float3(0.2f, 0.5f, 1.0f);  // 青
-    
-    return lerp(coolColor, warmColor, normalizedDot);
-}
+            // 頂点シェーダーの出力構造体（フラグメントシェーダーの入力）
+            struct Varyings
+            {
+                float4 positionCS : SV_POSITION;      // クリップ空間での位置
+                float3 positionWS : TEXCOORD0;        // ワールド空間での位置
+                float3 normalWS : TEXCOORD1;          // ワールド空間での法線
+                float3 tangentWS : TEXCOORD2;         // ワールド空間でのタンジェント
+                float3 bitangentWS : TEXCOORD3;       // ワールド空間でのバイタンジェント
+                float2 uv : TEXCOORD4;                // テクスチャ座標
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+                UNITY_VERTEX_OUTPUT_STEREO
+            };
 
-// 法線の可視化色を計算（デバッグ用）
-float3 VisualizeNormal(float3 normal)
-{
-    // 法線ベクトルを色として表示（-1から1を0から1にマップ）
-    return normal * 0.5f + 0.5f;
-}
+            // 頂点シェーダー
+            Varyings vert(Attributes input)
+            {
+                Varyings output = (Varyings)0;
+                
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_TRANSFER_INSTANCE_ID(input, output);
+                UNITY_INITIALIZE_VERTEX_OUTPUT_STEREO(output);
+                
+                // ワールド空間での位置を計算
+                VertexPositionInputs vertexInput = GetVertexPositionInputs(input.positionOS.xyz);
+                output.positionCS = vertexInput.positionCS;
+                output.positionWS = vertexInput.positionWS;
+                
+                // ワールド空間での法線とタンジェントを計算
+                VertexNormalInputs normalInput = GetVertexNormalInputs(input.normalOS, input.tangentOS);
+                output.normalWS = normalInput.normalWS;
+                output.tangentWS = normalInput.tangentWS;
+                output.bitangentWS = normalInput.bitangentWS;
+                
+                // テクスチャ座標を変換
+                output.uv = TRANSFORM_TEX(input.uv, _NormalMap);
+                
+                return output;
+            }
 
-// ピクセルシェーダー
-float4 PSMain(VertexOutput input) : SV_TARGET
-{
-    // 視点方向を計算
-    float3 viewDirection = normalize(CameraPosition.xyz - input.WorldPosition);
-    
-    // ベースとなるワールド空間の法線
-    float3 baseWorldNormal = normalize(input.WorldNormal);
-    
-    // ノーマルマップからタンジェント空間の法線を取得（強度調整済み）
-    float3 tangentNormal = GetAdjustedNormalFromMap(input.TexCoord, NormalMapIntensity);
-    
-    // タンジェント空間からワールド空間に変換
-    float3 finalWorldNormal = TangentToWorldNormal(
-        tangentNormal,
-        baseWorldNormal,
-        normalize(input.WorldTangent),
-        normalize(input.WorldBitangent)
-    );
-    
-    // 視点方向に基づく色を計算
-    float3 viewBasedColor = CalculateViewBasedColor(finalWorldNormal, viewDirection);
-    
-    // 法線の直接可視化（オプション - デバッグ用）
-    float3 normalVisualization = VisualizeNormal(finalWorldNormal);
-    
-    // 最終色を決定
-    // メインの色は視点ベースの色を使用し、
-    // 法線の可視化を少し混ぜることで詳細を強調
-    float3 finalColor = lerp(viewBasedColor, normalVisualization, 0.3f);
-    
-    return float4(finalColor, 1.0f);
-}
+            // ノーマルマップからタンジェント空間の法線を取得し、強度を調整する関数
+            float3 GetAdjustedNormalFromMap(float2 texCoord, float intensity)
+            {
+                // Unityのノーマルマップサンプリング関数を使用
+                float4 normalMap = SAMPLE_TEXTURE2D(_NormalMap, sampler_NormalMap, texCoord);
+                
+                // UnityのUnpackNormalScale関数を使用（DXT5nm対応）
+                float3 tangentSpaceNormal = UnpackNormalScale(normalMap, intensity);
+                
+                return tangentSpaceNormal;
+            }
 
-// エントリーポイントの定義（DirectX用）
-// 異なるシェーダーモデルやプラットフォームでの互換性のため
+            // タンジェント空間からワールド空間への変換
+            float3 TangentToWorldNormal(float3 tangentNormal, float3 worldNormal, float3 worldTangent, float3 worldBitangent)
+            {
+                // Unityの標準的なTBN変換を使用
+                return TransformTangentToWorld(tangentNormal, float3x3(worldTangent, worldBitangent, worldNormal));
+            }
 
-// シェーダーモデル 5.0 用のエントリーポイント
-VertexOutput vs_main(VertexInput input) : SV_POSITION
-{
-    return VSMain(input);
-}
+            // 視点方向に基づく色の計算
+            float3 CalculateViewBasedColor(float3 worldNormal, float3 viewDirection)
+            {
+                // 法線と視点方向の内積を計算
+                float viewDot = dot(worldNormal, viewDirection);
+                
+                // 内積値を0-1の範囲にマップ
+                float normalizedDot = viewDot * 0.5f + 0.5f;
+                
+                // 色を計算：
+                // - 視点に向いている面：暖色系（赤-オレンジ）
+                // - 視点から離れている面：寒色系（青-紫）
+                float3 warmColor = float3(1.0f, 0.5f, 0.2f);  // オレンジ
+                float3 coolColor = float3(0.2f, 0.5f, 1.0f);  // 青
+                
+                return lerp(coolColor, warmColor, normalizedDot);
+            }
 
-float4 ps_main(VertexOutput input) : SV_TARGET
-{
-    return PSMain(input);
+            // 法線の可視化色を計算（デバッグ用）
+            float3 VisualizeNormal(float3 normal)
+            {
+                // 法線ベクトルを色として表示（-1から1を0から1にマップ）
+                return normal * 0.5f + 0.5f;
+            }
+
+            // フラグメントシェーダー
+            float4 frag(Varyings input) : SV_Target
+            {
+                UNITY_SETUP_INSTANCE_ID(input);
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                
+                // カメラ方向を計算（Unityの組み込み関数を使用）
+                float3 viewDirection = GetWorldSpaceViewDir(input.positionWS);
+                viewDirection = normalize(viewDirection);
+                
+                // ベースとなるワールド空間の法線
+                float3 baseWorldNormal = normalize(input.normalWS);
+                
+                // ノーマルマップからタンジェント空間の法線を取得（強度調整済み）
+                float3 tangentNormal = GetAdjustedNormalFromMap(input.uv, _NormalMapIntensity);
+                
+                // タンジェント空間からワールド空間に変換
+                float3 finalWorldNormal = TangentToWorldNormal(
+                    tangentNormal,
+                    baseWorldNormal,
+                    normalize(input.tangentWS),
+                    normalize(input.bitangentWS)
+                );
+                
+                // 色モードに基づいて最終色を決定
+                float3 finalColor;
+                
+                if (_ColorMode == 0) // View Based
+                {
+                    finalColor = CalculateViewBasedColor(finalWorldNormal, viewDirection);
+                }
+                else if (_ColorMode == 1) // Direct Normal
+                {
+                    finalColor = VisualizeNormal(finalWorldNormal);
+                }
+                else // Mixed
+                {
+                    float3 viewBasedColor = CalculateViewBasedColor(finalWorldNormal, viewDirection);
+                    float3 normalVisualization = VisualizeNormal(finalWorldNormal);
+                    finalColor = lerp(viewBasedColor, normalVisualization, _ShowNormalVisualization);
+                }
+                
+                return float4(finalColor, 1.0f);
+            }
+
+            ENDHLSL
+        }
+    }
+
+    // Built-in Render Pipeline用のフォールバック
+    SubShader
+    {
+        Tags { "RenderType"="Opaque" }
+        LOD 200
+
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_instancing
+            
+            #include "UnityCG.cginc"
+
+            sampler2D _NormalMap;
+            float4 _NormalMap_ST;
+            float _NormalMapIntensity;
+            float _ShowNormalVisualization;
+            float _ColorMode;
+
+            struct appdata
+            {
+                float4 vertex : POSITION;
+                float3 normal : NORMAL;
+                float4 tangent : TANGENT;
+                float2 uv : TEXCOORD0;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            struct v2f
+            {
+                float4 pos : SV_POSITION;
+                float3 worldPos : TEXCOORD0;
+                float3 worldNormal : TEXCOORD1;
+                float3 worldTangent : TEXCOORD2;
+                float3 worldBitangent : TEXCOORD3;
+                float2 uv : TEXCOORD4;
+                UNITY_VERTEX_INPUT_INSTANCE_ID
+            };
+
+            v2f vert(appdata v)
+            {
+                v2f o;
+                UNITY_SETUP_INSTANCE_ID(v);
+                UNITY_TRANSFER_INSTANCE_ID(v, o);
+                
+                o.pos = UnityObjectToClipPos(v.vertex);
+                o.worldPos = mul(unity_ObjectToWorld, v.vertex).xyz;
+                o.worldNormal = UnityObjectToWorldNormal(v.normal);
+                o.worldTangent = UnityObjectToWorldDir(v.tangent.xyz);
+                o.worldBitangent = cross(o.worldNormal, o.worldTangent) * v.tangent.w;
+                o.uv = TRANSFORM_TEX(v.uv, _NormalMap);
+                
+                return o;
+            }
+
+            float3 GetAdjustedNormalFromMapBuiltin(float2 texCoord, float intensity)
+            {
+                float4 normalMap = tex2D(_NormalMap, texCoord);
+                return UnpackScaleNormal(normalMap, intensity);
+            }
+
+            float3 TangentToWorldNormalBuiltin(float3 tangentNormal, float3 worldNormal, float3 worldTangent, float3 worldBitangent)
+            {
+                float3x3 TBN = float3x3(worldTangent, worldBitangent, worldNormal);
+                return normalize(mul(tangentNormal, TBN));
+            }
+
+            float3 CalculateViewBasedColorBuiltin(float3 worldNormal, float3 viewDirection)
+            {
+                float viewDot = dot(worldNormal, viewDirection);
+                float normalizedDot = viewDot * 0.5f + 0.5f;
+                float3 warmColor = float3(1.0f, 0.5f, 0.2f);
+                float3 coolColor = float3(0.2f, 0.5f, 1.0f);
+                return lerp(coolColor, warmColor, normalizedDot);
+            }
+
+            float3 VisualizeNormalBuiltin(float3 normal)
+            {
+                return normal * 0.5f + 0.5f;
+            }
+
+            fixed4 frag(v2f i) : SV_Target
+            {
+                UNITY_SETUP_INSTANCE_ID(i);
+                
+                float3 viewDirection = normalize(_WorldSpaceCameraPos - i.worldPos);
+                float3 baseWorldNormal = normalize(i.worldNormal);
+                float3 tangentNormal = GetAdjustedNormalFromMapBuiltin(i.uv, _NormalMapIntensity);
+                float3 finalWorldNormal = TangentToWorldNormalBuiltin(
+                    tangentNormal,
+                    baseWorldNormal,
+                    normalize(i.worldTangent),
+                    normalize(i.worldBitangent)
+                );
+                
+                float3 finalColor;
+                if (_ColorMode == 0)
+                {
+                    finalColor = CalculateViewBasedColorBuiltin(finalWorldNormal, viewDirection);
+                }
+                else if (_ColorMode == 1)
+                {
+                    finalColor = VisualizeNormalBuiltin(finalWorldNormal);
+                }
+                else
+                {
+                    float3 viewBasedColor = CalculateViewBasedColorBuiltin(finalWorldNormal, viewDirection);
+                    float3 normalVisualization = VisualizeNormalBuiltin(finalWorldNormal);
+                    finalColor = lerp(viewBasedColor, normalVisualization, _ShowNormalVisualization);
+                }
+                
+                return fixed4(finalColor, 1.0f);
+            }
+            ENDCG
+        }
+    }
+    
+    FallBack "Diffuse"
 }
 
 /*
+Unity最適化版 法線可視化シェーダー
+
 使用方法とパラメータ説明:
 
-1. NormalMapIntensity パラメータ:
+1. Normal Map Intensity パラメータ:
    - 0.0: ノーマルマップの効果なし（ベース法線のみ）
    - 1.0: 標準のノーマルマップ強度
    - 2.0: ノーマルマップの効果を強調
 
-2. 色の意味:
+2. Color Mode:
+   - View Based: 視点方向に基づく色（暖色系/寒色系）
+   - Direct Normal: 法線を直接色として表示
+   - Mixed: 上記2つの混合
+
+3. Show Normal Visualization:
+   - Mixed モード時の混合比率を調整
+
+4. 色の意味（View Based モード）:
    - 暖色系（赤-オレンジ）: 視点に向いている面
    - 寒色系（青-紫）: 視点から離れている面
-   - 色の変化で表面の向きが分かる
 
-3. 必要なリソース:
-   - ノーマルマップテクスチャ（t0レジスタ）
-   - 頂点データ（Position, Normal, Tangent, TexCoord）
+5. Unity機能:
+   - Universal Render Pipeline (URP) 対応
+   - Built-in Render Pipeline フォールバック付き
+   - GPU Instancing 対応
+   - VR/AR (Single Pass Stereo) 対応
+   - DXT5nm ノーマルマップ対応
 
-4. DirectX/OpenGL互換性:
-   - HLSLベースですがGLSL変換が容易な構造
-   - セマンティクスとレジスタ指定を使用
+6. 使用手順:
+   1. マテリアルにこのシェーダーを適用
+   2. Normal Map スロットにノーマルマップを設定
+   3. パラメータを調整して法線を可視化
+
+7. 対応Unity バージョン:
+   - Unity 2019.3 以降（URP使用時）
+   - Unity 5.6 以降（Built-in使用時）
 */
